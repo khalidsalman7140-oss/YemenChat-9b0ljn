@@ -1,12 +1,12 @@
 // YemenChat - Webhook Service Layer
 // Replit Integration Bridge | "كلمة الفاتح" Protected
-// Powered by OnSpace.AI
+// NOTE: Local persistence handled by Supabase via RequestsContext
+// This service handles optional Replit webhook forwarding only.
 
-import AsyncStorage from '@react-native-async-storage/async-storage';
 import { API_CONFIG } from '@/constants/config';
 
 // ============================================================
-// DATA TYPES - JSON Lightweight Structures
+// DATA TYPES
 // ============================================================
 export interface ServiceRequest {
   id: string;
@@ -15,7 +15,7 @@ export interface ServiceRequest {
   phone: string;
   serviceType: string;
   description: string;
-  userData?: string;  // بيانات أو رموز المستخدم الحساسة
+  userData?: string;
   status: 'pending' | 'sent' | 'failed';
 }
 
@@ -26,49 +26,28 @@ export interface WebhookPayload {
   data: ServiceRequest;
 }
 
-// ============================================================
-// LOCAL ARCHIVE - Stores data locally first (Yemen internet resilience)
-// ============================================================
-const STORAGE_KEY = 'yemenchat_requests';
+// In-memory fallback (no AsyncStorage dependency)
+const _localCache: ServiceRequest[] = [];
 
 export async function saveRequestLocally(request: ServiceRequest): Promise<void> {
-  try {
-    const existing = await AsyncStorage.getItem(STORAGE_KEY);
-    const requests: ServiceRequest[] = existing ? JSON.parse(existing) : [];
-    requests.unshift(request);
-    // Keep last 500 requests
-    const trimmed = requests.slice(0, 500);
-    await AsyncStorage.setItem(STORAGE_KEY, JSON.stringify(trimmed));
-  } catch (error) {
-    console.error('Local save error:', error);
-  }
+  _localCache.unshift(request);
+  if (_localCache.length > 500) _localCache.length = 500;
 }
 
 export async function getLocalRequests(): Promise<ServiceRequest[]> {
-  try {
-    const data = await AsyncStorage.getItem(STORAGE_KEY);
-    return data ? JSON.parse(data) : [];
-  } catch {
-    return [];
-  }
+  return [..._localCache];
 }
 
 export async function updateRequestStatus(
   id: string,
   status: ServiceRequest['status']
 ): Promise<void> {
-  try {
-    const requests = await getLocalRequests();
-    const updated = requests.map((r) => (r.id === id ? { ...r, status } : r));
-    await AsyncStorage.setItem(STORAGE_KEY, JSON.stringify(updated));
-  } catch (error) {
-    console.error('Update status error:', error);
-  }
+  const req = _localCache.find((r) => r.id === id);
+  if (req) req.status = status;
 }
 
 // ============================================================
 // WEBHOOK BRIDGE - Send to Replit Backend
-// جسر الربط مع قاعدة بيانات يمن شات في Replit
 // ============================================================
 export async function sendToReplitWebhook(
   request: ServiceRequest
@@ -83,10 +62,7 @@ export async function sendToReplitWebhook(
   for (let attempt = 1; attempt <= API_CONFIG.RETRY_ATTEMPTS; attempt++) {
     try {
       const controller = new AbortController();
-      const timeoutId = setTimeout(
-        () => controller.abort(),
-        API_CONFIG.TIMEOUT_MS
-      );
+      const timeoutId = setTimeout(() => controller.abort(), API_CONFIG.TIMEOUT_MS);
 
       const response = await fetch(
         `${API_CONFIG.REPLIT_BASE_URL}${API_CONFIG.ENDPOINTS.submitRequest}`,
@@ -108,16 +84,14 @@ export async function sendToReplitWebhook(
         await updateRequestStatus(request.id, 'sent');
         return { success: true, message: 'تم إرسال الطلب بنجاح' };
       }
-    } catch (error) {
+    } catch {
       if (attempt === API_CONFIG.RETRY_ATTEMPTS) {
         await updateRequestStatus(request.id, 'failed');
-        // Data is safe locally - will retry on next submit
         return {
           success: false,
           message: 'تم حفظ طلبك محلياً وسيُرسل فور توفر الاتصال',
         };
       }
-      // Wait before retry (exponential backoff)
       await new Promise((resolve) => setTimeout(resolve, attempt * 1000));
     }
   }
@@ -126,7 +100,7 @@ export async function sendToReplitWebhook(
 }
 
 // ============================================================
-// MAIN SUBMIT FUNCTION - Save locally FIRST, then send
+// MAIN SUBMIT FUNCTION
 // ============================================================
 export async function submitServiceRequest(data: {
   name: string;
@@ -142,28 +116,17 @@ export async function submitServiceRequest(data: {
     ...data,
   };
 
-  // Step 1: Save locally immediately (works offline)
   await saveRequestLocally(request);
-
-  // Step 2: Attempt to send to Replit backend
   const result = await sendToReplitWebhook(request);
 
-  return {
-    ...result,
-    requestId: request.id,
-  };
+  return { ...result, requestId: request.id };
 }
 
-// Retry all failed/pending requests
 export async function retryPendingRequests(): Promise<void> {
   const requests = await getLocalRequests();
-  const pending = requests.filter(
-    (r) => r.status === 'pending' || r.status === 'failed'
-  );
-
+  const pending = requests.filter((r) => r.status === 'pending' || r.status === 'failed');
   for (const request of pending) {
     await sendToReplitWebhook(request);
-    // Small delay to not overwhelm Yemen's internet
     await new Promise((resolve) => setTimeout(resolve, 500));
   }
 }
